@@ -189,15 +189,28 @@ bool written_indirect(VkCommandBuffer cb, const uint8_t* p) {
 
 bool draw_inputs(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, const Cmd& c, DrawInputs& in) {
     // Vertex buffers: the bound ranges of the streams the vertex shader reads (the pipeline declares no others).
+    // Maxwell stops a vertex buffer at its bound end: past it a fetch reads zeros. A Vulkan binding has no end here, so
+    // a draw of more instances than it bound data for fetched whatever upload came after it. Zeros up to the last
+    // instance instead. The pipeline has no VkVertexInputBindingDivisorDescription (nvn_pipeline.cpp), so Vulkan steps
+    // an instance stream once per instance whatever the game's divisor, and that is the reach covered here.
+    // Instance streams only; a range inside a larger compute-written one reads that one's bytes (NX_CHECK_VERTS logs).
+    uint64_t need[15] = {};
     for (const ShaderIo& io : vs->refl.inputs)
-        if (io.location < g_state.attribs.size() && g_state.attribs[io.location].stream < 15)
-            in.used |= 1u << g_state.attribs[io.location].stream;
+        if (io.location < g_state.attribs.size() && g_state.attribs[io.location].stream < 15) {
+            const VertexAttrib& a = g_state.attribs[io.location];
+            in.used |= 1u << a.stream;
+            if (a.stream >= g_state.streams.size() || !g_state.streams[a.stream].divisor) continue;
+            const VertexStream& st = g_state.streams[a.stream];
+            const uint64_t last = uint64_t(uint32_t(c.i[2])) + uint32_t(std::max(1, c.i[3])) - 1;
+            need[a.stream] = std::max(need[a.stream], last * st.stride + a.offset + vk_block_bytes(vk_vertex_format(a.format)));
+        }
     for (uint32_t s = 0; s < 15; s++) {
         if (!(in.used >> s & 1)) continue;
         const Range& r = g_state.vertex_buffers[s];
         const uint8_t* p = r.address ? guest_bytes(r.address) : nullptr;
         uint64_t size = p ? std::min<uint64_t>(r.size, 64ull << 20) : 0;
-        in.vertex[s] = read_upload(cb, p, size, std::max<uint64_t>((size + 15) & ~15ull, 16), 16);
+        const uint64_t reach = std::max(size, std::min<uint64_t>(need[s], 64ull << 20));
+        in.vertex[s] = read_upload(cb, p, size, std::max<uint64_t>((reach + 15) & ~15ull, 16), 16);
     }
     if (!indexed) return true;
     uint32_t count = uint32_t(c.i[0]);
@@ -250,7 +263,7 @@ void check_vertex_ranges(const ShaderInfo* vs, const ShaderInfo* fs, bool indexe
         if (va.stream >= 15 || va.stream >= g_state.streams.size() || !(in.used >> va.stream & 1)) continue;
         const VertexStream& st = g_state.streams[va.stream];
         const Range& r = g_state.vertex_buffers[va.stream];
-        uint64_t last = st.divisor ? inst_hi / st.divisor : hi;
+        uint64_t last = st.divisor ? inst_hi : hi;  // as draw_inputs: one step per instance
         uint64_t end = last * st.stride + va.offset + vk_block_bytes(vk_vertex_format(va.format));
         uint64_t copied = r.address && guest_bytes(r.address) ? std::min<uint64_t>(r.size, 64ull << 20) : 0;
         if (end <= copied) continue;
